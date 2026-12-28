@@ -1,0 +1,44 @@
+name: Test and publish image
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+  packages: write
+env:
+  IMAGE: ghcr.io/dlinkoz/collatarr
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -r requirements.txt pytest
+          /tmp/venv/bin/python -m pytest -q
+      - name: Build
+        run: docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:test" .
+      - name: Start it both ways and check it answers
+        run: |
+          mkdir -p /tmp/a /tmp/b && sudo chown 109:117 /tmp/b
+          docker run -d --name puid -e PUID=109 -e PGID=117 -v /tmp/a:/config -p 7171:7171 "$IMAGE:test"
+          docker run -d --name user --user 109:117 -v /tmp/b:/config -p 7172:7171 "$IMAGE:test"
+          for port in 7171 7172; do
+            curl -fsS --retry 15 --retry-delay 1 --retry-all-errors "http://127.0.0.1:$port/api/status"
+          done
+          for dir in /tmp/a /tmp/b; do test "$(sudo stat -c %u:%g $dir/collatarr.db)" = 109:117; done
+          test "$(docker exec puid stat -c %u /proc/1)" = 109
+      - name: Logs if something failed
+        if: failure()
+        run: docker logs puid; docker logs user
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tags="${GITHUB_REF_NAME#v}"; else tags="latest sha-${GITHUB_SHA::7}"; fi
+          for tag in $tags; do docker tag "$IMAGE:test" "$IMAGE:$tag" && docker push "$IMAGE:$tag"; done

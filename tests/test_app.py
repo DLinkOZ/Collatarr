@@ -1,0 +1,194 @@
+import csv
+import io
+import sqlite3
+import time
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from tests import fake_plex
+
+
+@pytest.fixture
+def make(tmp_path):
+    fake_plex.app.state.methods.clear()
+    fake_plex.app.state.fail_sections.clear()
+    fake_plex.app.state.fail_batches = False
+    clients = []
+
+    def build(**env):
+        settings = {"CONFIG_DIR": str(tmp_path), "PLEX_URL": "http://plex", "PLEX_TOKEN": "test-token",
+                    "TMDB_API_KEY": "abc", **env}
+        app = create_app(settings, httpx.ASGITransport(fake_plex.app), httpx.ASGITransport(fake_plex.tmdb))
+        client = TestClient(app)
+        client.__enter__()
+        clients.append(client)
+        return client
+
+    yield build
+    for client in clients:
+        client.__exit__(None, None, None)
+
+
+def scan(client):
+    assert client.post("/api/scan").status_code == 202
+    for _ in range(400):
+        state = client.get("/api/status").json()["scan"]
+        if not state["running"]:
+            return state
+        time.sleep(0.02)
+    raise AssertionError("scan never finished")
+
+
+def titles(client, **params):
+    return [i["title"] for i in client.get("/api/items", params={"limit": 500, **params}).json()["items"]]
+
+
+def test_discovery_skips_photos_and_keeps_choices(make):
+    c = make()
+    assert [l["title"] for l in c.post("/api/libraries/discover").json()] == ["Home Videos", "Movies", "Music", "TV Shows"]
+    c.put("/api/libraries/3", json={"enabled": False})
+    libs = {l["title"]: l for l in c.post("/api/libraries/discover").json()}
+    assert libs["Home Videos"]["enabled"] == 0 and libs["Movies"]["enabled"] == 1
+
+
+def test_manual_library(make):
+    c = make()
+    assert any(l["title"] == "Hidden Movies" and l["manual"] for l in c.post("/api/libraries", json={"key": 9}).json())
+    assert scan(c)["errors"] == []
+    assert titles(c, library=9) == ["Secret Film"]
+    assert c.post("/api/libraries", json={"key": 55}).status_code == 502
+    assert c.post("/api/libraries", json={"key": 4}).status_code == 502  # photos
+    assert c.post("/api/libraries", json={"key": -1}).status_code == 422
+
+
+def test_full_scan_and_reports(make):
+    c = make()
+    assert scan(c)["errors"] == []
+    over = {l["title"]: l for l in c.get("/api/overview").json()}
+    movies = over["Movies"]
+    assert movies["total"] == 458  # spans several Plex pages
+    assert movies["no_collection"] == 455
+    assert movies["no_label"] == 456
+    assert (movies["no_genre"], movies["unmatched"], movies["gaps"], movies["locked"]) == (1, 1, 1, 1)
+    assert over["Home Videos"]["unmatched"] == 0  # personal media is never matched
+    assert over["Music"]["gaps"] == 0
+    assert titles(c, check="no_collection", library=2) == ["Kitchen Table Physics"]
+    assert titles(c, check="unmatched") == ["home_rip_final"]
+    assert titles(c, label="Family") == ["Harbor Lights", "Northbound", "The Quiet Orbit"]
+    assert titles(c, collection=701) == ["Harbor Lights", "Harbor Lights: Low Tide"]
+    item = c.get("/api/items", params={"q": "Low Tide"}).json()["items"][0]
+    assert item["lock"] == ["genre", "title"] and item["path"].endswith("Low Tide.mkv")
+    show = c.get("/api/items", params={"q": "Northbound"}).json()["items"][0]
+    assert show["path"] == "/media/tv/Northbound"
+
+
+def test_collections_and_tags(make):
+    c = make()
+    scan(c)
+    got = {x["title"]: (x["smart"], x["size"]) for x in c.get("/api/collections").json()}
+    assert got == {"Comfort Shows": (0, 1), "Harbor Lights": (0, 2), "Recent Sci-Fi": (1, 1), "Someday": (0, 0)}
+    labels = {x["tag"]: x["size"] for x in c.get("/api/tags/label").json()}
+    assert labels == {"4K": 1, "Family": 3}
+    family = next(x for x in c.get("/api/tags/label").json() if x["tag"] == "Family")
+    assert [(l["title"], l["size"]) for l in family["libraries"]] == [("Movies", 2), ("TV Shows", 1)]
+
+
+def test_incomplete_ignores_unreleased(make):
+    c = make()
+    scan(c)
+    [row] = c.get("/api/incomplete").json()
+    assert (row["owned"], row["total"], [m["title"] for m in row["missing"]]) == (2, 3, ["Harbor Lights: Landfall"])
+    assert [(i["title"], i["library"]) for i in row["have"]] == [("Harbor Lights", "Movies"), ("Harbor Lights: Low Tide", "Movies")]
+    assert len(c.get("/api/incomplete", params={"library": 1}).json()) == 1
+    assert c.get("/api/incomplete", params={"library": 3}).json() == []
+
+
+def test_search_treats_wildcards_literally(make):
+    c = make()
+    scan(c)
+    assert titles(c, q="100%_real") == ["=SUM(1,1)"]
+    assert titles(c, q="%%") == []
+
+
+def test_csv_neutralises_formulas(make):
+    c = make()
+    scan(c)
+    res = c.get("/api/items.csv", params={"library": 1})
+    rows = list(csv.reader(io.StringIO(res.text.lstrip("\ufeff"))))
+    assert len(rows) == 459 and any(r[0] == "'=SUM(1,1)" for r in rows)
+
+
+def test_only_ever_reads_from_plex(make):
+    c = make()
+    c.post("/api/libraries", json={"key": 9})
+    scan(c)
+    assert c.get("/api/poster/101").status_code == 200
+    assert set(fake_plex.app.state.methods) == {"GET"}
+
+
+def test_failed_library_keeps_old_data(make):
+    c = make()
+    scan(c)
+    fake_plex.app.state.fail_sections.add("1")
+    state = scan(c)
+    assert len(state["errors"]) == 1 and state["errors"][0].startswith("Movies:")
+    over = {l["title"]: l for l in c.get("/api/overview").json()}
+    assert over["Movies"]["total"] == 458 and over["Movies"]["error"]
+
+
+def test_batch_failure_falls_back(make):
+    c = make()
+    fake_plex.app.state.fail_batches = True
+    assert scan(c)["errors"] == []
+    assert c.get("/api/items").json()["total"] == 462
+
+
+def test_bad_token_and_missing_config(make):
+    assert "token" in scan(make(PLEX_TOKEN="wrong"))["errors"][0]
+    c = make(PLEX_URL="")
+    res = c.post("/api/libraries/discover")
+    assert res.status_code == 502 and "PLEX_URL" in res.json()["detail"]
+
+
+def test_password(make):
+    c = make(COLLATARR_PASSWORD="hunter")
+    assert c.get("/").status_code == 401
+    assert c.get("/", headers={"Authorization": "Basic %%%"}).status_code == 401
+    assert c.get("/", auth=("admin", "nope")).status_code == 401
+    assert c.get("/", auth=("admin", "hunter")).status_code == 200
+    assert c.get("/api/health").status_code == 200
+
+
+def test_token_never_reaches_the_browser(make):
+    c = make()
+    scan(c)
+    for path in ("status", "libraries", "overview", "items", "collections"):
+        assert "test-token" not in c.get("/api/" + path).text
+
+
+def test_multiple_files(make):
+    c = make()
+    scan(c)
+    assert titles(c, check="multi_file") == ["Old Epic", "Two Cuts"]
+    assert titles(c, check="versions") == ["Two Cuts"]
+    assert titles(c, check="split") == ["Old Epic"]
+    item = c.get("/api/items", params={"check": "split"}).json()["items"][0]
+    assert item["path"].split("\n") == ["/media/movies/Old Epic/cd1.avi", "/media/movies/Old Epic/cd2.avi"]
+
+
+def test_upgrade_keeps_existing_data(make, tmp_path):
+    c = make()
+    scan(c)
+    db = sqlite3.connect(tmp_path / "collatarr.db")
+    for column in ("versions", "parts"):
+        db.execute(f"ALTER TABLE items DROP COLUMN {column}")
+    db.commit()
+    db.close()
+    c = make()
+    assert c.get("/api/items").json()["total"] == 462
+    assert titles(c, check="multi_file") == []
+    scan(c)
+    assert len(titles(c, check="multi_file")) == 2

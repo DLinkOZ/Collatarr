@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Collatarr</title>
+<link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="#/overview"><img src="/static/icon.svg" alt="" width="28" height="28">Collatarr</a>
+  <form id="search" role="search"><input type="search" name="q" placeholder="Search titles and paths" aria-label="Search titles and paths"></form>
+  <span id="progress" role="status"></span>
+  <button id="scan" class="primary" type="button">Scan libraries</button>
+</header>
+<nav aria-label="Main">
+  <a href="#/overview">Overview</a>
+  <a href="#/library">Library</a>
+  <a href="#/collections">Collections</a>
+  <a href="#/labels">Labels</a>
+  <a href="#/genres">Genres</a>
+  <a href="#/incomplete">Incomplete</a>
+  <a href="#/settings">Settings</a>
+</nav>
+<main id="main" tabindex="-1"></main>
+<script src="/static/app.js"></script>
+</body>
+</html>
