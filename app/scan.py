@@ -54,12 +54,14 @@ class Scanner:
         self.task = None
         self.state = {"running": False, "step": "", "done": 0, "total": 0, "errors": []}
 
-    def start(self):
+    def start(self, only=None):
+        """Scan every enabled library, or just one."""
         if self.state["running"]:
             return False
         self.state = {"running": True, "step": "Connecting to Plex", "done": 0, "total": 0, "errors": []}
-        self.db.set_meta("last_scan", str(time.time()))
-        self.task = asyncio.create_task(self.run())
+        if only is None:  # refreshing one library shouldn't put off the scheduled scan of the rest
+            self.db.set_meta("last_scan", str(time.time()))
+        self.task = asyncio.create_task(self.run(only))
         return True
 
     def due(self, now):
@@ -78,12 +80,12 @@ class Scanner:
         await asyncio.to_thread(self.db.save_discovered, found)
         await asyncio.to_thread(self.db.set_meta, "machine_id", machine)
 
-    async def run(self):
+    async def run(self, only=None):
         try:
             await self.discover()
             async with self.make_plex() as plex:
                 for lib in await asyncio.to_thread(self.db.libraries):
-                    if not (lib["enabled"] and lib["available"]):
+                    if not (lib["enabled"] and lib["available"]) or only not in (None, lib["key"]):
                         continue
                     try:
                         await self.scan_library(plex, lib)

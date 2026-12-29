@@ -308,3 +308,20 @@ def test_switching_servers_clears_old_results(make, tmp_path):
 def test_database_is_private(make, tmp_path):
     make()
     assert (tmp_path / "collatarr.db").stat().st_mode & 0o077 == 0
+
+
+def test_scan_one_library(make):
+    c = make()
+    scan(c)
+    before = {l["key"]: l["scanned_at"] for l in c.get("/api/libraries").json()}
+    last = c.app.state.scanner.db.get_meta("last_scan")
+    time.sleep(1.1)  # scan times are stored to the second
+    assert c.post("/api/scan", params={"library": 2}).status_code == 202
+    while c.get("/api/status").json()["scan"]["running"]:
+        time.sleep(0.02)
+    after = {l["key"]: l["scanned_at"] for l in c.get("/api/libraries").json()}
+    assert [k for k in after if after[k] != before[k]] == [2]
+    assert c.get("/api/items").json()["total"] == 462
+    assert c.app.state.scanner.db.get_meta("last_scan") == last
+    c.put("/api/libraries/2", json={"enabled": False})
+    assert c.post("/api/scan", params={"library": 2}).status_code == 404

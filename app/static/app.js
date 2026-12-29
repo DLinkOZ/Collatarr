@@ -90,6 +90,7 @@ const pages = {
       return el;
     };
     const chip = (name, text) => p[name] && h("button", { type: "button", title: "Remove this filter", onclick: () => go({ [name]: "" }) }, text + " ✕");
+    const current = libs.find((l) => String(l.key) === p.library && l.enabled && l.available);
     const collection = colls.find((c) => String(c.key) === p.collection);
     const poster = view === "posters";
     const last = Math.max(1, Math.ceil(data.total / PAGE)), now = offset / PAGE + 1;
@@ -120,7 +121,9 @@ const pages = {
         select("check", "Show", "All titles", CHECKS),
         chip("q", `Search: ${p.q}`), chip("collection", `Collection: ${collection ? collection.title : p.collection}`),
         chip("label", `Label: ${p.label}`), chip("genre", `Genre: ${p.genre}`),
-        h("button", { type: "button", class: "end", onclick: () => go({ view: poster ? "" : "posters" }) }, poster ? "Table view" : "Poster view"),
+        current && h("button", { type: "button", class: "end", disabled: status.scan.running, title: "Last scan: " + when(current.scanned_at),
+          onclick: async (e) => { e.target.disabled = true; await startScan(current.key); if (!status.scan.running) e.target.disabled = false; } }, "Scan " + current.title),
+        h("button", { type: "button", class: current ? null : "end", onclick: () => go({ view: poster ? "" : "posters" }) }, poster ? "Table view" : "Poster view"),
         h("a", { class: "button", href: "/api/items.csv?" + query, download: "collatarr.csv" }, "Export CSV")),
       list,
       last > 1 && h("div", { class: "bar" },
@@ -190,7 +193,7 @@ const pages = {
           const added = (await api("libraries/discover", "POST")).filter((l) => !had.has(l.key)).length;
           return added ? `Found ${count(added, "new library").replace("librarys", "libraries")}. Choose which to include, then scan.` : "Library list is up to date. No new libraries.";
         }) }, libs.length ? "Refresh library list" : "Discover libraries"),
-        libs.length > 0 && h("button", { type: "button", class: "primary", disabled: !libs.some((l) => l.enabled && l.available) || status.scan.running, onclick: startScan }, "Scan selected libraries"),
+        libs.length > 0 && h("button", { type: "button", class: "primary", disabled: !libs.some((l) => l.enabled && l.available) || status.scan.running, onclick: () => startScan() }, "Scan selected libraries"),
         h("span", { id: "result", role: "status", class: "muted" })),
       h("h2", {}, "Add a library by ID"),
       h("p", { class: "muted" }, "Use this if a library doesn't show up above. In Plex Web, open the library and look for source= in the address bar."),
@@ -334,10 +337,10 @@ async function poll() {
   polling = setTimeout(poll, s.running ? 1000 : 15000);
 }
 
-async function startScan() {
-  try { await api("scan", "POST"); status.scan = { running: true }; await poll(); } catch (err) { main.prepend(note(err.message, true)); }
+async function startScan(library) {
+  try { await api("scan" + (library ? "?library=" + library : ""), "POST"); status.scan = { running: true }; await poll(); } catch (err) { main.prepend(note(err.message, true)); }
 }
-$("#scan").addEventListener("click", startScan);
+$("#scan").addEventListener("click", () => startScan());
 $("#search").addEventListener("submit", (e) => { e.preventDefault(); location.hash = link("library", { q: e.target.q.value.trim() }); });
 addEventListener("hashchange", () => { scrollTo(0, 0); render(); });
 poll().then(render);

@@ -20,7 +20,7 @@ from .login import Gate, make_record
 from .plex import PlexClient, PlexError, clean_url
 from .scan import Scanner
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 STATIC = Path(__file__).parent / "static"
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include URLs
@@ -245,8 +245,12 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
         return db.libraries()
 
     @app.post("/api/scan", status_code=202)
-    async def scan():
-        if not scanner.start():
+    async def scan(library: Optional[int] = None):
+        if library is not None:
+            libs = await asyncio.to_thread(db.libraries)
+            if not any(l["key"] == library and l["enabled"] and l["available"] for l in libs):
+                raise HTTPException(404, "That library isn't switched on in Settings")
+        if not scanner.start(library):
             raise HTTPException(409, "A scan is already running")
         return scanner.state
 
