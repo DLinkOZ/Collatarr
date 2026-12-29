@@ -48,9 +48,9 @@ def normalize(raw, library):
 
 
 class Scanner:
-    def __init__(self, db, make_plex, tmdb_key="", tmdb_transport=None):
+    def __init__(self, db, make_plex, tmdb_transport=None):
         self.db, self.make_plex = db, make_plex
-        self.tmdb_key, self.tmdb_transport = tmdb_key, tmdb_transport
+        self.tmdb_transport = tmdb_transport
         self.task = None
         self.state = {"running": False, "step": "", "done": 0, "total": 0, "errors": []}
 
@@ -58,8 +58,15 @@ class Scanner:
         if self.state["running"]:
             return False
         self.state = {"running": True, "step": "Connecting to Plex", "done": 0, "total": 0, "errors": []}
+        self.db.set_meta("last_scan", str(time.time()))
         self.task = asyncio.create_task(self.run())
         return True
+
+    def due(self, now):
+        """Whether a scheduled scan should start. Counts from the last scan, even across restarts."""
+        hours = float(self.db.get_meta("scan_hours") or 0)
+        return bool(hours and self.db.get_meta("plex_url") and not self.state["running"]
+                    and now - float(self.db.get_meta("last_scan") or 0) >= hours * 3600)
 
     def step(self, text, total=0):
         self.state.update(step=text, done=0, total=total)
@@ -83,8 +90,9 @@ class Scanner:
                     except PlexError as err:
                         self.state["errors"].append(f"{lib['title']}: {err}")
                         await asyncio.to_thread(self.db.set_error, lib["key"], str(err))
-            if self.tmdb_key:
-                await self.franchises()
+            key = await asyncio.to_thread(self.db.get_meta, "tmdb_key")
+            if key:
+                await self.franchises(key)
         except PlexError as err:
             self.state["errors"].append(str(err))
         except Exception as err:
@@ -112,17 +120,23 @@ class Scanner:
             self.state["done"] += 1
         await asyncio.to_thread(self.db.replace_library, lib["key"], items, collections)
 
-    async def franchises(self):
+    def tmdb_client(self, key):
+        bearer = key.count(".") == 2  # v4 tokens are JWTs; v3 keys are plain hex
+        return httpx.AsyncClient(
+            base_url="https://api.themoviedb.org/3", timeout=30, transport=self.tmdb_transport,
+            headers={"Authorization": f"Bearer {key}"} if bearer else {},
+            params={} if bearer else {"api_key": key})
+
+    async def check_tmdb(self, key):
+        async with self.tmdb_client(key) as http:
+            await self.tmdb(http, "/configuration")
+
+    async def franchises(self, key):
         """TMDB answers are cached: 90 days per film, 14 days per franchise."""
         now = time.time()
         owned = await asyncio.to_thread(self.db.owned_movies)
         todo = owned - await asyncio.to_thread(self.db.fresh, "tmdb_movies", now - 90 * DAY)
-        bearer = self.tmdb_key.count(".") == 2  # v4 tokens are JWTs; v3 keys are plain hex
-        async with httpx.AsyncClient(
-            base_url="https://api.themoviedb.org/3", timeout=30, transport=self.tmdb_transport,
-            headers={"Authorization": f"Bearer {self.tmdb_key}"} if bearer else {},
-            params={} if bearer else {"api_key": self.tmdb_key},
-        ) as http:
+        async with self.tmdb_client(key) as http:
             async def movie(i):
                 data = await self.tmdb(http, f"/movie/{i}")
                 return i, ((data or {}).get("belongs_to_collection") or {}).get("id"), now
@@ -160,7 +174,7 @@ class Scanner:
             if res.status_code == 404:
                 return None
             if res.status_code == 401:
-                raise PlexError("TMDB rejected the key. Check TMDB_API_KEY.")
+                raise PlexError("TMDB rejected the key. Check that you copied all of it.")
             if res.status_code >= 400:
                 raise PlexError(f"TMDB returned an error (HTTP {res.status_code}).")
             return res.json()

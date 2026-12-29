@@ -275,6 +275,10 @@ class Database:
             row = db.execute("SELECT value FROM meta WHERE name=?", (name,)).fetchone()
             return row["value"] if row else ""
 
+    def has_meta(self, name):
+        with self.open() as db:
+            return db.execute("SELECT 1 FROM meta WHERE name=?", (name,)).fetchone() is not None
+
     def set_meta(self, name, value):
         with self.open() as db:
             db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (name, value))

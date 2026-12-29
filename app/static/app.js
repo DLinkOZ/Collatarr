@@ -29,6 +29,7 @@ async function api(path, method = "GET", body) {
   const res = await fetch("/api/" + path, {
     method, headers: body ? { "Content-Type": "application/json" } : {}, body: body && JSON.stringify(body),
   });
+  if (res.status === 401) { location.reload(); return new Promise(() => {}); } // reloading makes the browser ask for the login
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Request failed (${res.status})`);
   return data;
@@ -147,7 +148,7 @@ const pages = {
 
   async incomplete(p) {
     const head = h("h1", {}, "Incomplete film series");
-    if (!status.tmdb) return [head, note("This page needs a free TMDB API key. Pass TMDB_API_KEY to the container under environment: in your compose file, run docker compose up -d, then scan.")];
+    if (!status.tmdb) return [head, note("This page needs a free TMDB API key. Add one in Settings, then scan.")];
     const [rows, every] = await Promise.all([api("incomplete" + (p.library ? "?library=" + encodeURIComponent(p.library) : "")), api("libraries")]);
     return [head, h("p", { class: "muted" }, "Series come from TMDB, so names can differ from your Plex collections. These are the ones where you own some of the released films but not all of them. Unreleased films aren't counted. Choosing a library shows series with a film in it, and films in your other scanned libraries still count as owned."),
       h("div", { class: "muted" }, `${rows.length.toLocaleString()} series`),
@@ -162,7 +163,7 @@ const pages = {
   },
 
   async settings() {
-    const [libs, server] = await Promise.all([api("libraries"), api("plex")]);
+    const [libs, saved] = await Promise.all([api("libraries"), api("settings")]);
     const act = (work) => async (e) => {
       e.preventDefault();
       const buttons = main.querySelectorAll("button, input");
@@ -175,7 +176,8 @@ const pages = {
     };
     const id = h("input", { type: "number", min: "1", required: true, id: "libid", placeholder: "e.g. 5" });
     return [h("h1", {}, "Settings"),
-      ...plexForm(server),
+      saved.leftover.length > 0 && note(`Your settings are stored in Collatarr now. You can remove these from your compose file: ${saved.leftover.join(", ")}.`),
+      ...plexForm(saved.plex),
       h("h2", {}, "Libraries"), h("p", { class: "muted" }, "Only libraries that are switched on are scanned and reported. Photo libraries aren't supported."),
       libs.length ? table(["Include", "Library", "Type", "Plex ID", num("Titles"), "Last scan"], libs.map((l) => h("tr", {},
         h("td", {}, h("input", { type: "checkbox", "aria-label": "Include " + l.title, checked: !!l.enabled, disabled: !l.available, onchange: act(() => api("libraries/" + l.key, "PUT", { enabled: !l.enabled })) })),
@@ -193,41 +195,85 @@ const pages = {
       h("h2", {}, "Add a library by ID"),
       h("p", { class: "muted" }, "Use this if a library doesn't show up above. In Plex Web, open the library and look for source= in the address bar."),
       h("form", { class: "bar", onsubmit: act(() => api("libraries", "POST", { key: Number(id.value) })) }, h("label", { for: "libid" }, "Plex library ID"), id, h("button", {}, "Add library")),
+      ...tmdbForm(saved.tmdb), ...scheduleForm(saved.schedule), ...loginForm(saved.login),
       h("p", { class: "muted" }, `Collatarr ${status.version}. This version only reads from Plex. It can't change your libraries.`)];
   },
 };
 
-function plexForm(server) {
-  const url = h("input", { id: "plexurl", type: "text", inputmode: "url", required: true, spellcheck: "false", autocomplete: "off", placeholder: "http://192.168.1.50:32400", value: server.url });
-  const token = h("input", { id: "plextoken", type: "password", autocomplete: "new-password", placeholder: server.has_token ? "Saved. Leave blank to keep it" : "Paste your Plex token" });
-  const verify = h("input", { type: "checkbox", checked: server.verify });
-  const said = h("span", { role: "status", class: "muted" });
-  const save = h("button", { class: server.source === "app" ? null : "primary" }, server.source === "env" ? "Save in Collatarr" : "Test and save");
-  const submit = async (e) => {
+// A settings form. send() saves and returns the message to show; if it fails, what was typed stays put.
+function saveForm(name, button, primary, rows, send, extra) {
+  const said = h("span", { id: name + "-said", role: "status", class: "muted" });
+  const run = (work) => async (e) => {
     e.preventDefault();
-    save.disabled = true;
+    const buttons = form.querySelectorAll("button");
+    buttons.forEach((b) => (b.disabled = true));
     said.className = "muted";
-    said.textContent = "Connecting to Plex";
+    said.textContent = "Saving";
     try {
-      const done = await api("plex", "PUT", { url: url.value, token: token.value, verify: verify.checked });
+      const text = await work();
       await poll();
       await render();
-      $("#plexsaid").textContent = `Connected and saved. ${done.switched ? "This is a different server, so the old scan results were cleared. " : ""}${done.env ? "You can now remove the PLEX_ settings from your compose file." : ""}`;
+      const spot = document.getElementById(name + "-said");
+      if (spot) spot.textContent = text;
     } catch (err) {
       said.className = "none";
-      said.textContent = err.message; // the form keeps what was typed
-      save.disabled = false;
+      said.textContent = err.message;
+      buttons.forEach((b) => (b.disabled = false));
     }
   };
-  said.id = "plexsaid";
+  const form = h("form", { class: "fields", onsubmit: run(send) }, rows,
+    h("div", { class: "bar wide" }, h("button", { class: primary ? "primary" : null }, button),
+      extra && h("button", { type: "button", onclick: run(extra.send) }, extra.label), said));
+  return form;
+}
+const field = (id, label, props) => {
+  const input = h("input", { id, type: "text", autocomplete: "off", spellcheck: "false", ...props });
+  return { input, row: [h("label", { for: id }, label), input] };
+};
+const outside = (href, text) => h("a", { href, target: "_blank", rel: "noreferrer" }, text);
+
+function plexForm(server) {
+  const url = field("plexurl", "Server address", { inputmode: "url", required: true, placeholder: "http://192.168.1.50:32400", value: server.url });
+  const token = field("plextoken", "Token", { type: "password", autocomplete: "new-password", placeholder: server.has_token ? "Saved. Leave blank to keep it" : "Paste your Plex token" });
+  const verify = h("input", { type: "checkbox", checked: server.verify });
   return [h("h2", {}, "Plex server"),
-    h("p", { class: "muted" }, server.source === "env" ? "These settings come from your compose file. Save them here to manage them in Collatarr instead."
-      : "Use your server's LAN address, not localhost. ", server.source !== "env" && h("a", { href: "https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/", target: "_blank", rel: "noreferrer" }, "How to find your token")),
-    h("form", { class: "fields", onsubmit: submit },
-      h("label", { for: "plexurl" }, "Server address"), url,
-      h("label", { for: "plextoken" }, "Token"), token,
-      h("label", { class: "switch wide" }, verify, "Check the HTTPS certificate"),
-      h("div", { class: "bar wide" }, save, said))];
+    h("p", { class: "muted" }, "Use your server's LAN address, not localhost. ", outside("https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/", "How to find your token")),
+    saveForm("plex", "Test and save", !server.has_token, [url.row, token.row, h("label", { class: "switch wide" }, verify, "Check the HTTPS certificate")], async () => {
+      const done = await api("settings/plex", "PUT", { url: url.input.value, token: token.input.value, verify: verify.checked });
+      return "Connected and saved." + (done.switched ? " This is a different server, so the old scan results were cleared." : "");
+    })];
+}
+
+function tmdbForm(tmdb) {
+  const key = field("tmdbkey", "API key", { type: "password", autocomplete: "new-password", required: true, placeholder: tmdb.has_key ? "Saved. Paste a new one to replace it" : "Paste your TMDB key" });
+  return [h("h2", {}, "TMDB"),
+    h("p", { class: "muted" }, "Optional. A free key turns on the Incomplete page. Your films' TMDB IDs are sent to TMDB to look up each series. ", outside("https://www.themoviedb.org/settings/api", "Get a key")),
+    saveForm("tmdb", "Test and save", false, key.row, async () => {
+      await api("settings/tmdb", "PUT", { key: key.input.value });
+      return "Key works and is saved. Scan to fill in the Incomplete page.";
+    }, tmdb.has_key && { label: "Remove key", send: async () => { await api("settings/tmdb", "PUT", { key: "" }); return "Key removed."; } })];
+}
+
+function scheduleForm(schedule) {
+  const choices = [[0, "Off"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Every day"], [168, "Every week"]];
+  if (!choices.some(([v]) => v === schedule.hours)) choices.push([schedule.hours, `Every ${schedule.hours} hours`]);
+  const pick = h("select", { id: "every" }, choices.map(([v, t]) => h("option", { value: v }, t)));
+  pick.value = String(schedule.hours);
+  return [h("h2", {}, "Automatic scans"), saveForm("schedule", "Save", false, [h("label", { for: "every" }, "Scan"), pick], async () => {
+    await api("settings/schedule", "PUT", { hours: Number(pick.value) });
+    return Number(pick.value) ? "Saved. Time is counted from the last scan." : "Automatic scans are off.";
+  })];
+}
+
+function loginForm(login) {
+  const user = field("loginuser", "Username", { required: true, autocomplete: "username", value: login.username || "admin" });
+  const pass = field("loginpass", login.enabled ? "New password" : "Password", { type: "password", autocomplete: "new-password", required: true, minlength: "8" });
+  return [h("h2", {}, "Login"),
+    h("p", { class: "muted" }, login.enabled ? "A login is required." : "Off. Anyone on your network can open Collatarr.", " Your browser asks you to sign in again after a change."),
+    saveForm("login", login.enabled ? "Change login" : "Turn on login", false, [user.row, pass.row], async () => {
+      await api("settings/login", "PUT", { enabled: true, username: user.input.value, password: pass.input.value });
+      return "Login saved.";
+    }, login.enabled && { label: "Turn off login", send: async () => { await api("settings/login", "PUT", { enabled: false }); return "Login is off."; } })];
 }
 
 function welcome() {

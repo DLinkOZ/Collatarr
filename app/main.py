@@ -1,11 +1,11 @@
 """Collatarr web server."""
 import asyncio
-import base64
 import csv
 import io
+import json
 import logging
 import os
-import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -16,10 +16,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import CHECKS, SORTS, Database
+from .login import Gate, make_record
 from .plex import PlexClient, PlexError, clean_url
 from .scan import Scanner
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 STATIC = Path(__file__).parent / "static"
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include URLs
@@ -35,6 +36,20 @@ class PlexServer(BaseModel):
     verify: bool = True
 
 
+class TmdbKey(BaseModel):
+    key: str = Field(max_length=1000)
+
+
+class Schedule(BaseModel):
+    hours: float = Field(ge=0, le=720)
+
+
+class Login(BaseModel):
+    enabled: bool
+    username: str = Field("", max_length=100)
+    password: str = Field("", max_length=200)
+
+
 class Toggle(BaseModel):
     enabled: bool
 
@@ -45,35 +60,59 @@ def cell(value):
     return "'" + text if text[:1] in "=+-@\t\r" and text else text
 
 
+OLD_ENV = ("PLEX_URL", "PLEX_TOKEN", "PLEX_VERIFY_SSL", "TMDB_API_KEY", "SCAN_INTERVAL_HOURS",
+           "COLLATARR_USERNAME", "COLLATARR_PASSWORD")
+
+
+def import_env(db, env):
+    """Settings used to come from Docker. Copy in any that haven't been set in the app yet."""
+    value = lambda name: (env.get(name) or "").strip()
+    if value("PLEX_URL") and value("PLEX_TOKEN") and not db.has_meta("plex_url"):
+        try:
+            url = clean_url(value("PLEX_URL"))
+        except PlexError:
+            url = value("PLEX_URL")
+        db.set_meta("plex_token", value("PLEX_TOKEN"))
+        db.set_meta("plex_verify", "false" if value("PLEX_VERIFY_SSL").lower() == "false" else "true")
+        db.set_meta("plex_url", url)
+    if value("TMDB_API_KEY") and not db.has_meta("tmdb_key"):
+        db.set_meta("tmdb_key", value("TMDB_API_KEY"))
+    if value("SCAN_INTERVAL_HOURS") and not db.has_meta("scan_hours"):
+        try:
+            hours = Schedule(hours=float(value("SCAN_INTERVAL_HOURS"))).hours
+        except ValueError:
+            hours = 0
+        db.set_meta("scan_hours", str(hours))
+    if env.get("COLLATARR_PASSWORD") and not db.has_meta("login"):
+        db.set_meta("login", make_record(env.get("COLLATARR_USERNAME") or "admin", env["COLLATARR_PASSWORD"]))
+
+
 def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
     db = Database(Path(env.get("CONFIG_DIR", "/config")) / "collatarr.db")
 
+    import_env(db, env)
+    leftover = [name for name in OLD_ENV if env.get(name)]
+    gate = Gate()
+
     def plex_config():
-        """The server saved in Settings, or else the one from the container's environment."""
-        if db.get_meta("plex_url"):
-            return {"url": db.get_meta("plex_url"), "token": db.get_meta("plex_token"),
-                    "verify": db.get_meta("plex_verify") != "false", "source": "app"}
-        url, token = env.get("PLEX_URL", "").strip(), env.get("PLEX_TOKEN", "").strip()
-        return {"url": url, "token": token, "verify": env.get("PLEX_VERIFY_SSL", "true").lower() != "false",
-                "source": "env" if url and token else ""}
+        return {"url": db.get_meta("plex_url"), "token": db.get_meta("plex_token"),
+                "verify": db.get_meta("plex_verify") != "false"}
 
     def make_plex(config=None):
         config = config or plex_config()
         return PlexClient(config["url"], config["token"], config["verify"], plex_transport)
 
-    scanner = Scanner(db, make_plex, env.get("TMDB_API_KEY", "").strip(), tmdb_transport)
-    hours = float(env.get("SCAN_INTERVAL_HOURS") or 0)
-    password = env.get("COLLATARR_PASSWORD", "")
-    login = f"{env.get('COLLATARR_USERNAME') or 'admin'}:{password}".encode()
+    scanner = Scanner(db, make_plex, tmdb_transport)
 
     async def schedule():
         while True:
-            await asyncio.sleep(hours * 3600)
-            scanner.start()
+            await asyncio.sleep(60)
+            if await asyncio.to_thread(scanner.due, time.time()):
+                scanner.start()
 
     @asynccontextmanager
     async def lifespan(_):
-        timer = asyncio.create_task(schedule()) if hours > 0 else None
+        timer = asyncio.create_task(schedule())
         yield
         for task in (timer, scanner.task):
             if task:
@@ -84,14 +123,14 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        if password and request.url.path != "/api/health":
-            scheme, _, sent = request.headers.get("authorization", "").partition(" ")
-            try:
-                given = base64.b64decode(sent) if scheme.lower() == "basic" else b""
-            except ValueError:
-                given = b""
-            if not secrets.compare_digest(given, login):
-                return Response("Sign in to Collatarr", 401, {"WWW-Authenticate": 'Basic realm="Collatarr"'})
+        path = request.url.path
+        if path != "/api/health":
+            record = await asyncio.to_thread(db.get_meta, "login")
+            if not await asyncio.to_thread(gate.allows, record, request.headers.get("authorization", "")):
+                # The page handles this for its own calls, so only page loads make the browser ask.
+                ask = {} if path.startswith("/api/") else {
+                    "WWW-Authenticate": 'Basic realm="Collatarr", charset="UTF-8"'}
+                return Response("Sign in to Collatarr", 401, ask)
         res = await call_next(request)
         res.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'"
         res.headers["X-Content-Type-Options"] = "nosniff"
@@ -108,21 +147,52 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
 
     @app.get("/api/status")
     def status():
-        return {"version": VERSION, "scan": scanner.state, "tmdb": bool(scanner.tmdb_key),
-                "configured": bool(plex_config()["source"]),
+        return {"version": VERSION, "scan": scanner.state, "tmdb": bool(db.get_meta("tmdb_key")),
+                "configured": bool(db.get_meta("plex_url")),
                 "machine_id": db.get_meta("machine_id")}
 
-    def plex_public():
-        """Everything about the server except the token itself."""
-        config = plex_config()
-        return {"url": config["url"], "verify": config["verify"], "source": config["source"],
-                "has_token": bool(config["token"]), "env": bool(env.get("PLEX_URL") or env.get("PLEX_TOKEN"))}
+    @app.get("/api/settings")
+    def settings():
+        """Everything Settings shows. Secrets are only ever reported as present or not."""
+        config, login = plex_config(), db.get_meta("login")
+        return {
+            "plex": {"url": config["url"], "verify": config["verify"], "has_token": bool(config["token"])},
+            "tmdb": {"has_key": bool(db.get_meta("tmdb_key"))},
+            "schedule": {"hours": float(db.get_meta("scan_hours") or 0)},
+            "login": {"enabled": login not in ("", "off"),
+                      "username": json.loads(login)["username"] if login not in ("", "off") else ""},
+            "leftover": leftover,
+        }
 
-    @app.get("/api/plex")
-    def plex_settings():
-        return plex_public()
+    @app.put("/api/settings/tmdb")
+    async def save_tmdb(body: TmdbKey):
+        key = body.key.strip()
+        if key and not (key.isascii() and key.isprintable() and " " not in key):
+            raise HTTPException(422, "That key has characters TMDB keys don't use. Copy it again.")
+        if key:
+            await scanner.check_tmdb(key)
+        await asyncio.to_thread(db.set_meta, "tmdb_key", key)
+        return {"has_key": bool(key)}
 
-    @app.put("/api/plex")
+    @app.put("/api/settings/schedule")
+    def save_schedule(body: Schedule):
+        db.set_meta("scan_hours", str(body.hours))
+        return body
+
+    @app.put("/api/settings/login")
+    def save_login(body: Login):
+        if not body.enabled:
+            db.set_meta("login", "off")
+            return {"enabled": False}
+        username = body.username.strip()
+        if not username or ":" in username:
+            raise HTTPException(422, "Enter a username without a colon.")
+        if len(body.password) < 8:
+            raise HTTPException(422, "Use a password of at least 8 characters.")
+        db.set_meta("login", make_record(username, body.password))
+        return {"enabled": True}
+
+    @app.put("/api/settings/plex")
     async def save_plex(body: PlexServer):
         if scanner.state["running"]:
             raise HTTPException(409, "Wait for the scan to finish before changing servers")
@@ -148,7 +218,7 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
                                 ("plex_verify", "true" if body.verify else "false")):
                 db.set_meta(name, value)
             db.save_discovered(found)
-            return {**plex_public(), "switched": switched, "libraries": len(found)}
+            return {"url": url, "switched": switched, "libraries": len(found)}
 
         return await asyncio.to_thread(save)
 

@@ -1,6 +1,9 @@
 import csv
 import io
+import os
 import sqlite3
+import subprocess
+import sys
 import time
 
 import httpx
@@ -165,7 +168,7 @@ def test_password(make):
 def test_token_never_reaches_the_browser(make):
     c = make()
     scan(c)
-    for path in ("status", "plex", "libraries", "overview", "items", "collections"):
+    for path in ("status", "settings", "libraries", "overview", "items", "collections"):
         assert "test-token" not in c.get("/api/" + path).text
 
 
@@ -195,7 +198,7 @@ def test_upgrade_keeps_existing_data(make, tmp_path):
 
 
 def put(client, url="http://plex", token="", **extra):
-    return client.put("/api/plex", json={"url": url, "token": token, **extra})
+    return client.put("/api/settings/plex", json={"url": url, "token": token, **extra})
 
 
 def test_plex_server_set_up_in_the_app(make):
@@ -208,18 +211,67 @@ def test_plex_server_set_up_in_the_app(make):
     assert scan(c)["errors"] == []
     again = make(PLEX_URL="", PLEX_TOKEN="")  # survives a restart
     assert again.get("/api/status").json()["configured"]
-    assert again.get("/api/plex").json()["source"] == "app"
 
 
-def test_moving_from_compose_keeps_scans(make):
-    c = make()
+def test_docker_settings_are_copied_in_once(make):
+    c = make(SCAN_INTERVAL_HOURS="12", COLLATARR_PASSWORD="old-password")
+    assert c.get("/api/settings").status_code == 401
+    c.auth = ("admin", "old-password")
     scan(c)
-    assert c.get("/api/plex").json()["source"] == "env"
-    res = put(c).json()  # blank token: keep the one from the environment
-    assert (res["source"], res["switched"]) == ("app", False)
-    c = make(PLEX_URL="", PLEX_TOKEN="")
+    got = c.get("/api/settings").json()
+    assert got["plex"] == {"url": "http://plex", "verify": True, "has_token": True}
+    assert got["tmdb"]["has_key"] and got["schedule"]["hours"] == 12 and "PLEX_TOKEN" in got["leftover"]
+    # Removing them from Docker changes nothing.
+    c = make(PLEX_URL="", PLEX_TOKEN="", TMDB_API_KEY="")
+    c.auth = ("admin", "old-password")
     assert c.get("/api/items").json()["total"] == 462
     assert scan(c)["errors"] == []
+    assert c.get("/api/settings").json()["leftover"] == []
+    # What's saved in the app beats what's still in Docker.
+    c.put("/api/settings/login", json={"enabled": False})
+    c.put("/api/settings/tmdb", json={"key": ""})
+    c = make(COLLATARR_PASSWORD="old-password")
+    assert c.get("/api/settings").json()["login"]["enabled"] is False
+    assert c.get("/api/settings").json()["tmdb"]["has_key"] is False
+
+
+def test_tmdb_key_is_checked_before_saving(make):
+    c = make(TMDB_API_KEY="")
+    assert c.put("/api/settings/tmdb", json={"key": "bad-key"}).status_code == 502
+    assert not c.get("/api/status").json()["tmdb"]
+    assert c.put("/api/settings/tmdb", json={"key": " good-key "}).status_code == 200
+    assert "good-key" not in c.get("/api/settings").text
+    scan(c)
+    assert len(c.get("/api/incomplete").json()) == 1
+
+
+def test_schedule_counts_from_last_scan(make):
+    c = make()
+    due = c.app.state.scanner.due
+    assert not due(time.time() + 10**9)  # off by default
+    assert c.put("/api/settings/schedule", json={"hours": -1}).status_code == 422
+    c.put("/api/settings/schedule", json={"hours": 6})
+    scan(c)
+    assert not due(time.time() + 5 * 3600)
+    assert due(time.time() + 6 * 3600 + 5)
+
+
+def test_login_set_in_the_app(make, tmp_path):
+    c = make()
+    for bad in ({"username": "a:b", "password": "long-enough"}, {"username": "pat", "password": "short"}):
+        assert c.put("/api/settings/login", json={"enabled": True, **bad}).status_code == 422
+    c.put("/api/settings/login", json={"enabled": True, "username": "sam", "password": "long-enough"})
+    assert b"long-enough" not in (tmp_path / "collatarr.db").read_bytes()
+    assert c.get("/api/items").status_code == 401 and "www-authenticate" not in c.get("/api/items").headers
+    assert "www-authenticate" in c.get("/").headers
+    for _ in range(2):
+        assert c.get("/", auth=("sam", "long-enough")).status_code == 200
+        assert c.get("/", auth=("sam", "wrong-password")).status_code == 401
+        assert c.get("/", auth=("other", "long-enough")).status_code == 401
+    c.put("/api/settings/login", json={"enabled": True, "username": "sam", "password": "new-password"}, auth=("sam", "long-enough"))
+    assert c.get("/", auth=("sam", "long-enough")).status_code == 401
+    done = subprocess.run([sys.executable, "-m", "app.login", "off"], env={**os.environ, "CONFIG_DIR": str(tmp_path)}, capture_output=True)
+    assert done.returncode == 0 and c.get("/").status_code == 200
 
 
 def test_saved_token_is_never_sent_to_a_new_address(make):
@@ -229,7 +281,7 @@ def test_saved_token_is_never_sent_to_a_new_address(make):
     assert put(c, "http://evil").status_code == 422
     assert put(c, "https://plex").status_code == 422
     assert fake_plex.app.state.methods == []
-    assert c.get("/api/plex").json()["url"] == "http://plex"
+    assert c.get("/api/settings").json()["plex"]["url"] == "http://plex"
 
 
 def test_bad_plex_settings_are_not_saved(make):

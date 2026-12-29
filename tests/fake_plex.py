@@ -132,6 +132,11 @@ def photo(url: str):
 tmdb = FastAPI()
 
 
+@tmdb.get("/3/configuration")
+def tmdb_configuration(api_key: str = ""):
+    return Response(status_code=401 if api_key == "bad-key" else 200, content="{}")
+
+
 @tmdb.get("/3/movie/{key}")
 def tmdb_movie(key: int):
     if key == 1003:
