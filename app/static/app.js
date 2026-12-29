@@ -162,7 +162,7 @@ const pages = {
   },
 
   async settings() {
-    const libs = await api("libraries");
+    const [libs, server] = await Promise.all([api("libraries"), api("plex")]);
     const act = (work) => async (e) => {
       e.preventDefault();
       const buttons = main.querySelectorAll("button, input");
@@ -175,20 +175,20 @@ const pages = {
     };
     const id = h("input", { type: "number", min: "1", required: true, id: "libid", placeholder: "e.g. 5" });
     return [h("h1", {}, "Settings"),
-      !status.configured && note("Plex isn't set up yet. Add PLEX_URL and PLEX_TOKEN to your .env file, then restart Collatarr.", true),
+      ...plexForm(server),
       h("h2", {}, "Libraries"), h("p", { class: "muted" }, "Only libraries that are switched on are scanned and reported. Photo libraries aren't supported."),
       libs.length ? table(["Include", "Library", "Type", "Plex ID", num("Titles"), "Last scan"], libs.map((l) => h("tr", {},
         h("td", {}, h("input", { type: "checkbox", "aria-label": "Include " + l.title, checked: !!l.enabled, disabled: !l.available, onchange: act(() => api("libraries/" + l.key, "PUT", { enabled: !l.enabled })) })),
         h("td", {}, l.title, !l.available && h("div", { class: "none" }, "No longer in Plex")),
         h("td", {}, { movie: "Movies", show: "TV", artist: "Music" }[l.type] + (l.manual ? ", added by ID" : "")),
         h("td", {}, l.key), h("td", { class: "num" }, l.items.toLocaleString()), h("td", { class: "muted" }, when(l.scanned_at)))))
-        : note("No libraries yet. Discover them from Plex to start."),
-      h("div", { class: "bar" }, h("button", { type: "button", class: libs.length ? null : "primary", onclick: act(async () => {
+        : note(status.configured ? "No libraries yet. Discover them from Plex to start." : "Your libraries will appear here once you add your Plex server."),
+      h("div", { class: "bar" }, h("button", { type: "button", class: libs.length || !status.configured ? null : "primary", disabled: !status.configured, onclick: act(async () => {
           const had = new Set(libs.map((l) => l.key));
           const added = (await api("libraries/discover", "POST")).filter((l) => !had.has(l.key)).length;
           return added ? `Found ${count(added, "new library").replace("librarys", "libraries")}. Choose which to include, then scan.` : "Library list is up to date. No new libraries.";
         }) }, libs.length ? "Refresh library list" : "Discover libraries"),
-        libs.length && h("button", { type: "button", class: "primary", disabled: !libs.some((l) => l.enabled && l.available) || status.scan.running, onclick: startScan }, "Scan selected libraries"),
+        libs.length > 0 && h("button", { type: "button", class: "primary", disabled: !libs.some((l) => l.enabled && l.available) || status.scan.running, onclick: startScan }, "Scan selected libraries"),
         h("span", { id: "result", role: "status", class: "muted" })),
       h("h2", {}, "Add a library by ID"),
       h("p", { class: "muted" }, "Use this if a library doesn't show up above. In Plex Web, open the library and look for source= in the address bar."),
@@ -197,10 +197,43 @@ const pages = {
   },
 };
 
+function plexForm(server) {
+  const url = h("input", { id: "plexurl", type: "text", inputmode: "url", required: true, spellcheck: "false", autocomplete: "off", placeholder: "http://192.168.1.50:32400", value: server.url });
+  const token = h("input", { id: "plextoken", type: "password", autocomplete: "new-password", placeholder: server.has_token ? "Saved. Leave blank to keep it" : "Paste your Plex token" });
+  const verify = h("input", { type: "checkbox", checked: server.verify });
+  const said = h("span", { role: "status", class: "muted" });
+  const save = h("button", { class: server.source === "app" ? null : "primary" }, server.source === "env" ? "Save in Collatarr" : "Test and save");
+  const submit = async (e) => {
+    e.preventDefault();
+    save.disabled = true;
+    said.className = "muted";
+    said.textContent = "Connecting to Plex";
+    try {
+      const done = await api("plex", "PUT", { url: url.value, token: token.value, verify: verify.checked });
+      await poll();
+      await render();
+      $("#plexsaid").textContent = `Connected and saved. ${done.switched ? "This is a different server, so the old scan results were cleared. " : ""}${done.env ? "You can now remove the PLEX_ settings from your compose file." : ""}`;
+    } catch (err) {
+      said.className = "none";
+      said.textContent = err.message; // the form keeps what was typed
+      save.disabled = false;
+    }
+  };
+  said.id = "plexsaid";
+  return [h("h2", {}, "Plex server"),
+    h("p", { class: "muted" }, server.source === "env" ? "These settings come from your compose file. Save them here to manage them in Collatarr instead."
+      : "Use your server's LAN address, not localhost. ", server.source !== "env" && h("a", { href: "https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/", target: "_blank", rel: "noreferrer" }, "How to find your token")),
+    h("form", { class: "fields", onsubmit: submit },
+      h("label", { for: "plexurl" }, "Server address"), url,
+      h("label", { for: "plextoken" }, "Token"), token,
+      h("label", { class: "switch wide" }, verify, "Check the HTTPS certificate"),
+      h("div", { class: "bar wide" }, save, said))];
+}
+
 function welcome() {
   return h("div", { class: "note" }, status.configured
     ? ["Nothing scanned yet. ", h("a", { href: "#/settings" }, "Choose your libraries"), ", then scan them."]
-    : "Plex isn't set up yet. Add PLEX_URL and PLEX_TOKEN to your .env file, then restart Collatarr.");
+    : ["Plex isn't set up yet. ", h("a", { href: "#/settings" }, "Add your Plex server"), " to start."]);
 }
 
 // The one library dropdown, shared by every page that can be narrowed to a library.

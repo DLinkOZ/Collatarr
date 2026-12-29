@@ -57,6 +57,11 @@ class Database:
     def __init__(self, path):
         self.path = str(path)
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        open(self.path, "a").close()
+        try:
+            os.chmod(self.path, 0o600)  # it can hold the Plex token
+        except OSError:
+            pass  # some network filesystems don't support this
         with self.open() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
@@ -131,6 +136,12 @@ class Database:
                 db.executemany("INSERT OR IGNORE INTO members VALUES(?,?)",
                                [(m, c["key"]) for m in c["members"] if m in known])
             db.execute("UPDATE libraries SET scanned_at=datetime('now')||'Z', error=NULL WHERE key=?", (key,))
+
+    def forget_scans(self):
+        """Drop everything read from Plex, for when the app is pointed at a different server."""
+        with self.open() as db:
+            for table in ("libraries", "items", "tags", "collections", "members"):
+                db.execute(f"DELETE FROM {table}")
 
     # --- reports ---------------------------------------------------------
     def overview(self):

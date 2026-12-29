@@ -150,7 +150,7 @@ def test_bad_token_and_missing_config(make):
     assert "token" in scan(make(PLEX_TOKEN="wrong"))["errors"][0]
     c = make(PLEX_URL="")
     res = c.post("/api/libraries/discover")
-    assert res.status_code == 502 and "PLEX_URL" in res.json()["detail"]
+    assert res.status_code == 502 and "Settings" in res.json()["detail"]
 
 
 def test_password(make):
@@ -165,7 +165,7 @@ def test_password(make):
 def test_token_never_reaches_the_browser(make):
     c = make()
     scan(c)
-    for path in ("status", "libraries", "overview", "items", "collections"):
+    for path in ("status", "plex", "libraries", "overview", "items", "collections"):
         assert "test-token" not in c.get("/api/" + path).text
 
 
@@ -192,3 +192,67 @@ def test_upgrade_keeps_existing_data(make, tmp_path):
     assert titles(c, check="multi_file") == []
     scan(c)
     assert len(titles(c, check="multi_file")) == 2
+
+
+def put(client, url="http://plex", token="", **extra):
+    return client.put("/api/plex", json={"url": url, "token": token, **extra})
+
+
+def test_plex_server_set_up_in_the_app(make):
+    c = make(PLEX_URL="", PLEX_TOKEN="")
+    assert not c.get("/api/status").json()["configured"]
+    assert put(c).status_code == 422  # no token anywhere yet
+    res = put(c, " plex/web/index.html#!/ ", " test-token ")
+    assert res.status_code == 200 and "test-token" not in res.text
+    assert res.json()["url"] == "http://plex" and res.json()["libraries"] == 4
+    assert scan(c)["errors"] == []
+    again = make(PLEX_URL="", PLEX_TOKEN="")  # survives a restart
+    assert again.get("/api/status").json()["configured"]
+    assert again.get("/api/plex").json()["source"] == "app"
+
+
+def test_moving_from_compose_keeps_scans(make):
+    c = make()
+    scan(c)
+    assert c.get("/api/plex").json()["source"] == "env"
+    res = put(c).json()  # blank token: keep the one from the environment
+    assert (res["source"], res["switched"]) == ("app", False)
+    c = make(PLEX_URL="", PLEX_TOKEN="")
+    assert c.get("/api/items").json()["total"] == 462
+    assert scan(c)["errors"] == []
+
+
+def test_saved_token_is_never_sent_to_a_new_address(make):
+    c = make()
+    put(c)
+    fake_plex.app.state.methods.clear()
+    assert put(c, "http://evil").status_code == 422
+    assert put(c, "https://plex").status_code == 422
+    assert fake_plex.app.state.methods == []
+    assert c.get("/api/plex").json()["url"] == "http://plex"
+
+
+def test_bad_plex_settings_are_not_saved(make):
+    c = make(PLEX_URL="", PLEX_TOKEN="")
+    assert put(c, token="wrong").status_code == 502
+    assert put(c, token="caf\u00e9").status_code == 422
+    for url in ("", "ftp://plex", "http://", "http://a b", "http://u:p@plex", "http://plex:notaport", "http://[bad"):
+        assert put(c, url, "test-token").status_code == 502, url
+    assert not c.get("/api/status").json()["configured"]
+
+
+def test_switching_servers_clears_old_results(make, tmp_path):
+    c = make()
+    scan(c)
+    db = sqlite3.connect(tmp_path / "collatarr.db")
+    db.execute("UPDATE meta SET value='another-server' WHERE name='machine_id'")
+    db.commit()
+    db.close()
+    assert put(c, token="test-token").json()["switched"] is True
+    assert c.get("/api/items").json()["total"] == 0
+    assert len(c.get("/api/libraries").json()) == 4
+
+
+def test_database_is_private(make, tmp_path):
+    make()
+    assert (tmp_path / "collatarr.db").stat().st_mode & 0o077 == 0

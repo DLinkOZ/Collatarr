@@ -17,10 +17,10 @@ Collatarr is **read-only**. It only sends GET requests to Plex and can't change 
 
 You need Docker with Compose, and your [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
 
-1. Copy the service from [`compose.yaml`](compose.yaml) into your compose file. Set `PLEX_URL` to your server's LAN address, and `PUID`/`PGID` to the user that should own `/config`.
-2. Put `PLEX_TOKEN=...` in the `.env` file next to your compose file. All the optional settings are listed in [`.env.example`](.env.example); add any you want under `environment:`.
-3. Run `docker compose up -d collatarr` and open `http://<docker-host>:7171`.
-4. In **Settings**, select **Discover libraries**, switch off any you don't want, then select **Scan libraries**.
+1. Copy the service from [`compose.yaml`](compose.yaml) into your compose file. Set `PUID`/`PGID` to the user that should own `/config`. Optional settings are listed in [`.env.example`](.env.example).
+2. Run `docker compose up -d collatarr` and open `http://<docker-host>:7171`.
+3. In **Settings**, enter your Plex server's LAN address and token, then select **Test and save**. Your libraries appear below.
+4. Switch off any libraries you don't want, then select **Scan selected libraries**.
 
 To update: `docker compose pull collatarr && docker compose up -d collatarr`
 
@@ -29,6 +29,7 @@ To build it yourself instead: `docker build -t collatarr .`
 ## Good to know
 
 - **Keep it on your LAN.** There's no login unless you set `COLLATARR_PASSWORD`, and it's sent unencrypted unless you put HTTPS in front.
+- **Your Plex token is stored unencrypted** in `/config/collatarr.db`, so protect that folder and its backups. The app never sends the token to the browser, and asks for it again if the server address changes.
 - **TV is tracked per show and music per artist.** The path is the folder, not each episode or track.
 - **"No collection" counts smart collections as collections.** A title that's only in a smart collection isn't listed as missing one.
 - **Home-video libraries** that use Plex's personal media agent aren't reported as unmatched.

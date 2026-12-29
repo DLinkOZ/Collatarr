@@ -1,4 +1,6 @@
 """Read-only Plex client. It has no method that sends anything but GET."""
+from urllib.parse import urlsplit
+
 import httpx
 
 PAGE = 200
@@ -15,10 +17,26 @@ def truthy(value):
     return value in (True, 1, "1", "true")
 
 
+def clean_url(text):
+    """Tidy a typed or pasted server address, such as one copied from Plex Web."""
+    text = text.strip()
+    try:
+        parts = urlsplit(text if "://" in text else "http://" + text)
+        port = f":{parts.port}" if parts.port else ""
+        host = parts.hostname
+    except ValueError:
+        host = None
+    if not host or parts.scheme not in ("http", "https") or "@" in parts.netloc or any(c.isspace() for c in text):
+        raise PlexError("That isn't a valid server address. Use something like http://192.168.1.50:32400.")
+    host = f"[{host}]" if ":" in host else host
+    path = parts.path.rstrip("/")
+    return f"{parts.scheme}://{host}{port}{'' if path.startswith('/web') else path}"
+
+
 class PlexClient:
     def __init__(self, url, token, verify=True, transport=None):
         if not url or not token:
-            raise PlexError("Set PLEX_URL and PLEX_TOKEN in your .env file, then restart Collatarr.")
+            raise PlexError("Plex isn't set up yet. Add your server in Settings.")
         self.http = httpx.AsyncClient(
             base_url=url.rstrip("/"),
             headers={
@@ -43,10 +61,10 @@ class PlexClient:
             res = await self.http.get(path, params=params)
         except httpx.TimeoutException:
             raise PlexError("Plex took too long to answer.") from None
-        except httpx.HTTPError as err:
-            raise PlexError(f"Couldn't reach Plex ({type(err).__name__}). Check PLEX_URL.") from None
+        except (httpx.HTTPError, httpx.InvalidURL) as err:
+            raise PlexError(f"Couldn't reach Plex ({type(err).__name__}). Check the server address.") from None
         if res.status_code == 401:
-            raise PlexError("Plex rejected the token. Check PLEX_TOKEN.")
+            raise PlexError("Plex rejected the token. Check the token in Settings.")
         if res.status_code == 404:
             raise PlexError("Plex has nothing at that address or ID.")
         if res.status_code >= 400:
@@ -58,7 +76,7 @@ class PlexClient:
         try:
             return res.json()["MediaContainer"]
         except (ValueError, KeyError, TypeError):
-            raise PlexError("The server answered, but not like Plex does. Check PLEX_URL.") from None
+            raise PlexError("The server answered, but not like Plex does. Check the server address.") from None
 
     async def paged(self, path, params=None):
         """Every entry from a list endpoint, whether or not it honours paging."""

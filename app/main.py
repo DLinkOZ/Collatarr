@@ -16,10 +16,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import CHECKS, SORTS, Database
-from .plex import PlexClient, PlexError
+from .plex import PlexClient, PlexError, clean_url
 from .scan import Scanner
 
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 STATIC = Path(__file__).parent / "static"
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include URLs
@@ -27,6 +27,12 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include U
 
 class ManualLibrary(BaseModel):
     key: int = Field(gt=0)
+
+
+class PlexServer(BaseModel):
+    url: str = Field(max_length=500)
+    token: str = Field("", max_length=500)
+    verify: bool = True
 
 
 class Toggle(BaseModel):
@@ -41,8 +47,20 @@ def cell(value):
 
 def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
     db = Database(Path(env.get("CONFIG_DIR", "/config")) / "collatarr.db")
-    verify = env.get("PLEX_VERIFY_SSL", "true").lower() != "false"
-    make_plex = lambda: PlexClient(env.get("PLEX_URL", ""), env.get("PLEX_TOKEN", ""), verify, plex_transport)
+
+    def plex_config():
+        """The server saved in Settings, or else the one from the container's environment."""
+        if db.get_meta("plex_url"):
+            return {"url": db.get_meta("plex_url"), "token": db.get_meta("plex_token"),
+                    "verify": db.get_meta("plex_verify") != "false", "source": "app"}
+        url, token = env.get("PLEX_URL", "").strip(), env.get("PLEX_TOKEN", "").strip()
+        return {"url": url, "token": token, "verify": env.get("PLEX_VERIFY_SSL", "true").lower() != "false",
+                "source": "env" if url and token else ""}
+
+    def make_plex(config=None):
+        config = config or plex_config()
+        return PlexClient(config["url"], config["token"], config["verify"], plex_transport)
+
     scanner = Scanner(db, make_plex, env.get("TMDB_API_KEY", "").strip(), tmdb_transport)
     hours = float(env.get("SCAN_INTERVAL_HOURS") or 0)
     password = env.get("COLLATARR_PASSWORD", "")
@@ -91,8 +109,48 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
     @app.get("/api/status")
     def status():
         return {"version": VERSION, "scan": scanner.state, "tmdb": bool(scanner.tmdb_key),
-                "configured": bool(env.get("PLEX_URL") and env.get("PLEX_TOKEN")),
+                "configured": bool(plex_config()["source"]),
                 "machine_id": db.get_meta("machine_id")}
+
+    def plex_public():
+        """Everything about the server except the token itself."""
+        config = plex_config()
+        return {"url": config["url"], "verify": config["verify"], "source": config["source"],
+                "has_token": bool(config["token"]), "env": bool(env.get("PLEX_URL") or env.get("PLEX_TOKEN"))}
+
+    @app.get("/api/plex")
+    def plex_settings():
+        return plex_public()
+
+    @app.put("/api/plex")
+    async def save_plex(body: PlexServer):
+        if scanner.state["running"]:
+            raise HTTPException(409, "Wait for the scan to finish before changing servers")
+        current = await asyncio.to_thread(plex_config)
+        url, token = clean_url(body.url), body.token.strip()
+        if not token:
+            # Never send a saved token to a new address: whoever changed it may not know the token.
+            if not current["token"] or url != current["url"].rstrip("/"):
+                raise HTTPException(422, "Enter the Plex token. It's needed again whenever the address changes.")
+            token = current["token"]
+        if not (token.isascii() and token.isprintable()) or " " in token:
+            raise HTTPException(422, "That token has characters Plex tokens don't use. Copy it again.")
+        async with make_plex({"url": url, "token": token, "verify": body.verify}) as plex:
+            found = await plex.libraries()
+            machine = await plex.machine_id()
+
+        def save():
+            before = db.get_meta("machine_id")
+            switched = bool(before and machine and before != machine)
+            if switched:
+                db.forget_scans()
+            for name, value in (("plex_url", url), ("plex_token", token), ("machine_id", machine),
+                                ("plex_verify", "true" if body.verify else "false")):
+                db.set_meta(name, value)
+            db.save_discovered(found)
+            return {**plex_public(), "switched": switched, "libraries": len(found)}
+
+        return await asyncio.to_thread(save)
 
     @app.get("/api/libraries")
     def libraries():
