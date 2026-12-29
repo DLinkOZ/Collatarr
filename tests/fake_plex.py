@@ -152,3 +152,52 @@ def tmdb_collection():
         {"id": 1009, "title": "Harbor Lights: Landfall", "release_date": "2008-05-01"},
         {"id": 1010, "title": "Harbor Lights 4", "release_date": "2999-01-01"},
         {"id": 1011, "title": "Harbor Lights 5", "release_date": ""}]}
+
+
+radarr = FastAPI()
+radarr.state.name = "Radarr"
+radarr.state.movies = []
+radarr.state.changes = []
+
+
+@radarr.middleware("http")
+async def radarr_key(request: Request, call_next):
+    if request.headers.get("x-api-key") != "radarrkey":
+        return Response(status_code=401)
+    if request.method != "GET":
+        radarr.state.changes.append((request.method, request.url.path))
+    return await call_next(request)
+
+
+@radarr.get("/api/v3/system/status")
+def radarr_status():
+    return {"appName": radarr.state.name}
+
+
+@radarr.get("/api/v3/rootfolder")
+def radarr_roots():
+    return [{"id": 1, "path": "/content/movies"}, {"id": 2, "path": "/content/kids"}]
+
+
+@radarr.get("/api/v3/qualityprofile")
+def radarr_profiles():
+    return [{"id": 1, "name": "Any"}, {"id": 4, "name": "HD-1080p"}]
+
+
+@radarr.get("/api/v3/movie")
+def radarr_movies(tmdbId: int = 0):
+    return [m for m in radarr.state.movies if not tmdbId or m["tmdbId"] == tmdbId]
+
+
+@radarr.get("/api/v3/movie/lookup/tmdb")
+def radarr_lookup(tmdbId: int):
+    return {"title": "Harbor Lights: Landfall", "tmdbId": tmdbId, "year": 2008, "id": 0, "titleSlug": str(tmdbId)}
+
+
+@radarr.post("/api/v3/movie", status_code=201)
+async def radarr_add(request: Request):
+    film = await request.json()
+    if film["rootFolderPath"] not in ("/content/movies", "/content/kids"):
+        return JSONResponse([{"propertyName": "RootFolderPath", "errorMessage": "Root folder does not exist"}], 400)
+    radarr.state.movies.append({**film, "hasFile": False})
+    return film

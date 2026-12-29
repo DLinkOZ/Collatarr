@@ -18,9 +18,10 @@ from pydantic import BaseModel, Field
 from .db import CHECKS, SORTS, Database
 from .login import Gate, make_record
 from .plex import PlexClient, PlexError, clean_url
+from .radarr import RadarrClient
 from .scan import Scanner
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 STATIC = Path(__file__).parent / "static"
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include URLs
@@ -38,6 +39,19 @@ class PlexServer(BaseModel):
 
 class TmdbKey(BaseModel):
     key: str = Field(max_length=1000)
+
+
+class RadarrServer(BaseModel):
+    url: str = Field(max_length=500)
+    key: str = Field("", max_length=200)
+    root: str = Field("", max_length=1000)
+    quality: int = Field(0, ge=0)
+    search: bool = True
+
+
+class AddFilm(BaseModel):
+    root: str = Field(max_length=1000)
+    quality: int = Field(gt=0)
 
 
 class Schedule(BaseModel):
@@ -88,7 +102,7 @@ def import_env(db, env):
         db.set_meta("login", make_record(env.get("COLLATARR_USERNAME") or "admin", env["COLLATARR_PASSWORD"]))
 
 
-def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
+def create_app(env=os.environ, plex_transport=None, tmdb_transport=None, radarr_transport=None):
     db = Database(Path(env.get("CONFIG_DIR", "/config")) / "collatarr.db")
 
     import_env(db, env)
@@ -110,6 +124,16 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
             await asyncio.sleep(60)
             if await asyncio.to_thread(scanner.due, time.time()):
                 scanner.start()
+
+    def radarr_config():
+        return json.loads(db.get_meta("radarr") or "null") or {
+            "url": "", "key": "", "root": "", "quality": 0, "search": True}
+
+    def make_radarr(config):
+        return RadarrClient(config["url"], config["key"], radarr_transport)
+
+    radarr_cache = {"until": 0, "movies": {}}
+    radarr_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(_):
@@ -148,7 +172,7 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
 
     @app.get("/api/status")
     def status():
-        return {"version": VERSION, "scan": scanner.state, "tmdb": bool(db.get_meta("tmdb_key")),
+        return {"version": VERSION, "scan": scanner.state, "tmdb": bool(db.get_meta("tmdb_key")), "radarr": bool(radarr_config()["key"]),
                 "configured": bool(db.get_meta("plex_url")),
                 "machine_id": db.get_meta("machine_id")}
 
@@ -159,6 +183,8 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
         return {
             "plex": {"url": config["url"], "verify": config["verify"], "has_token": bool(config["token"])},
             "tmdb": {"has_key": bool(db.get_meta("tmdb_key"))},
+            "radarr": {**{k: v for k, v in radarr_config().items() if k != "key"},
+                       "has_key": bool(radarr_config()["key"])},
             "schedule": {"hours": float(db.get_meta("scan_hours") or 0)},
             "login": {"enabled": login not in ("", "off"),
                       "username": json.loads(login)["username"] if login not in ("", "off") else ""},
@@ -174,6 +200,62 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
             await scanner.check_tmdb(key)
         await asyncio.to_thread(db.set_meta, "tmdb_key", key)
         return {"has_key": bool(key)}
+
+    @app.put("/api/settings/radarr")
+    async def save_radarr(body: RadarrServer):
+        current = await asyncio.to_thread(radarr_config)
+        url, key = clean_url(body.url, "http://192.168.1.50:7878"), body.key.strip()
+        if not key:
+            # As with Plex, never send a saved key to a new address.
+            if not current["key"] or url != current["url"]:
+                raise HTTPException(422, "Enter the Radarr API key. It's needed again whenever the address changes.")
+            key = current["key"]
+        if not (key.isascii() and key.isalnum()):
+            raise HTTPException(422, "That key has characters Radarr keys don't use. Copy it again.")
+        config = {"url": url, "key": key, "root": body.root, "quality": body.quality, "search": body.search}
+        async with make_radarr(config) as radarr:
+            await radarr.check()
+            options = await radarr.options()
+        # A different server may not have the same folders and profiles.
+        if config["root"] not in options["roots"]:
+            config["root"] = ""
+        if config["quality"] not in [p["id"] for p in options["profiles"]]:
+            config["quality"] = 0
+        await asyncio.to_thread(db.set_meta, "radarr", json.dumps(config))
+        radarr_cache["until"] = 0
+        return {"ready": bool(config["root"] and config["quality"])}
+
+    @app.delete("/api/settings/radarr")
+    def remove_radarr():
+        db.set_meta("radarr", "")
+        radarr_cache["until"] = 0
+        return {"ok": True}
+
+    @app.get("/api/radarr/options")
+    async def radarr_options():
+        config = await asyncio.to_thread(radarr_config)
+        async with make_radarr(config) as radarr:
+            return {**await radarr.options(), "root": config["root"], "quality": config["quality"],
+                    "search": config["search"]}
+
+    @app.get("/api/radarr/movies")
+    async def radarr_movies():
+        async with radarr_lock:
+            if time.time() > radarr_cache["until"]:
+                async with make_radarr(await asyncio.to_thread(radarr_config)) as radarr:
+                    radarr_cache.update(movies=await radarr.movies(), until=time.time() + 60)
+            return radarr_cache["movies"]
+
+    @app.put("/api/radarr/movies/{tmdb_id}")
+    async def add_to_radarr(tmdb_id: int, body: AddFilm):
+        listed = {m["id"] for row in await asyncio.to_thread(db.incomplete) for m in row["missing"]}
+        if tmdb_id not in listed:
+            raise HTTPException(422, "That film isn't on the Incomplete page")
+        config = await asyncio.to_thread(radarr_config)
+        async with radarr_lock, make_radarr(config) as radarr:
+            added = await radarr.add(tmdb_id, body.root, body.quality, config["search"])
+            radarr_cache["movies"].setdefault(tmdb_id, False)
+        return {"added": added}
 
     @app.put("/api/settings/schedule")
     def save_schedule(body: Schedule):

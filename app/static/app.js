@@ -153,14 +153,15 @@ const pages = {
     const head = h("h1", {}, "Incomplete film series");
     if (!status.tmdb) return [head, note("This page needs a free TMDB API key. Add one in Settings, then scan.")];
     const [rows, every] = await Promise.all([api("incomplete" + (p.library ? "?library=" + encodeURIComponent(p.library) : "")), api("libraries")]);
+    const radarr = status.radarr ? radarrButtons(rows) : { bar: h("a", { class: "button", href: "#/settings" }, "Connect Radarr to add films"), film: () => null, series: () => null };
     return [head, h("p", { class: "muted" }, "Series come from TMDB, so names can differ from your Plex collections. These are the ones where you own some of the released films but not all of them. Unreleased films aren't counted. Choosing a library shows series with a film in it, and films in your other scanned libraries still count as owned."),
       h("div", { class: "muted" }, `${rows.length.toLocaleString()} series`),
-      h("div", { class: "bar" }, libraryPicker("incomplete", p, every.filter((l) => l.type === "movie" && l.incomplete)), h("a", { class: "button", href: "#/settings" }, "Choose libraries")),
+      h("div", { class: "bar" }, libraryPicker("incomplete", p, every.filter((l) => l.type === "movie" && l.incomplete)), h("a", { class: "button", href: "#/settings" }, "Choose libraries"), radarr.bar),
       rows.length ? table(["Series", num("Owned"), "You have", "Missing"], rows.map((r) => h("tr", {},
         h("td", {}, h("a", { href: "https://www.themoviedb.org/collection/" + r.id, target: "_blank", rel: "noreferrer" }, r.name)),
         h("td", { class: "num" }, `${r.owned} of ${r.total}`),
         h("td", {}, r.have.map((i) => h("div", {}, title(i), h("span", { class: "muted" }, ` ${i.year ? `(${i.year}) ` : ""}in ${i.library}`)))),
-        h("td", {}, h("div", { class: "tags" }, r.missing.map((m) => h("a", { class: "tag", href: "https://www.themoviedb.org/movie/" + m.id, target: "_blank", rel: "noreferrer" }, `${m.title} (${m.date.slice(0, 4)})`)))))))
+        h("td", {}, r.missing.map((m) => h("div", { class: "film" }, outside("https://www.themoviedb.org/movie/" + m.id, `${m.title} (${m.date.slice(0, 4)})`), radarr.film(m))), radarr.series(r)))))
         : note("No incomplete series found. If you haven't scanned since adding the key, scan now."),
       h("p", { class: "muted" }, "This product uses the TMDB API but is not endorsed or certified by TMDB.")];
   },
@@ -201,8 +202,8 @@ const pages = {
       h("h2", {}, "Add a library by ID"),
       h("p", { class: "muted" }, "Use this if a library doesn't show up above. In Plex Web, open the library and look for source= in the address bar."),
       h("form", { class: "bar", onsubmit: act(() => api("libraries", "POST", { key: Number(id.value) })) }, h("label", { for: "libid" }, "Plex library ID"), id, h("button", {}, "Add library")),
-      ...tmdbForm(saved.tmdb), ...scheduleForm(saved.schedule), ...loginForm(saved.login),
-      h("p", { class: "muted" }, `Collatarr ${status.version}. This version only reads from Plex. It can't change your libraries.`)];
+      ...tmdbForm(saved.tmdb), ...(await radarrForm(saved.radarr)), ...scheduleForm(saved.schedule), ...loginForm(saved.login),
+      h("p", { class: "muted" }, `Collatarr ${status.version}. It only reads from Plex and can't change your libraries.`)];
   },
 };
 
@@ -258,6 +259,89 @@ function tmdbForm(tmdb) {
       await api("settings/tmdb", "PUT", { key: key.input.value });
       return "Key works and is saved. Scan to fill in the Incomplete page.";
     }, tmdb.has_key && { label: "Remove key", send: async () => { await api("settings/tmdb", "PUT", { key: "" }); return "Key removed."; } })];
+}
+
+async function radarrForm(radarr) {
+  const url = field("radarrurl", "Server address", { inputmode: "url", required: true, placeholder: "http://192.168.1.50:7878", value: radarr.url });
+  const key = field("radarrkey", "API key", { type: "password", autocomplete: "new-password", placeholder: radarr.has_key ? "Saved. Leave blank to keep it" : "From Radarr: Settings > General" });
+  const search = h("input", { type: "checkbox", checked: radarr.search });
+  let options, trouble;
+  if (radarr.has_key) try { options = await api("radarr/options"); } catch (err) { trouble = err.message; }
+  const picks = options && addPickers(options, radarr);
+  return [h("h2", {}, "Radarr"),
+    h("p", { class: "muted" }, "Optional. Puts an Add button next to each missing film on the Incomplete page. Collatarr only adds films. It never changes or deletes anything in Radarr."),
+    trouble && note(trouble, true),
+    saveForm("radarr", "Test and save", false, [url.row, key.row,
+      picks && [h("label", { for: "radarrroot" }, "Add to folder"), picks.root, h("label", { for: "radarrquality" }, "Quality"), picks.quality],
+      h("label", { class: "switch wide" }, search, "Search for the film as soon as it's added")], async () => {
+      const done = await api("settings/radarr", "PUT", { url: url.input.value, key: key.input.value, search: search.checked,
+        root: picks ? picks.root.value : radarr.root, quality: Number(picks ? picks.quality.value : radarr.quality) });
+      addTo = null;
+      return done.ready ? "Connected and saved." : "Connected. Now choose a folder and quality, then save again.";
+    }, radarr.has_key && { label: "Disconnect", send: async () => { await api("settings/radarr", "DELETE"); addTo = null; return "Radarr is disconnected."; } })];
+}
+
+function addPickers(options, chosen) {
+  const pick = (id, label, first, list, value) => {
+    const el = h("select", { id, "aria-label": label }, h("option", { value: "" }, first), list.map(([v, t]) => h("option", { value: v }, t)));
+    el.value = list.some(([v]) => String(v) === String(value)) ? String(value) : "";
+    return el;
+  };
+  return { root: pick("radarrroot", "Add to folder", "Choose a folder", options.roots.map((r) => [r, r]), chosen.root),
+    quality: pick("radarrquality", "Quality", "Choose a quality", options.profiles.map((q) => [q.id, q.name]), chosen.quality) };
+}
+
+// The Add buttons on the Incomplete page. Radarr is asked after the page shows, so a slow Radarr doesn't hold it up.
+let addTo = null; // the folder and quality picked on the page, kept until a reload
+function radarrButtons(rows) {
+  const bar = h("span", { class: "bar end", role: "status" }, h("span", { class: "muted" }, "Checking Radarr"));
+  const spots = new Map(), groups = [], state = new Map(); // film id -> "", "working", "added", "listed", "have" or "error: ..."
+  let picks;
+  const film = (m) => { const el = h("span", { class: "spot" }); spots.set(m.id, [...(spots.get(m.id) || []), { el, m }]); return el; };
+  const series = (r) => { const el = h("div", {}); groups.push({ el, r }); return el; };
+  const ready = () => picks.root.value && picks.quality.value;
+  const waiting = (list) => list.filter((m) => !state.get(m.id) || state.get(m.id).startsWith("error"));
+  const add = async (films) => {
+    for (const m of films) {
+      state.set(m.id, "working"); draw();
+      try {
+        const done = await api("radarr/movies/" + m.id, "PUT", { root: picks.root.value, quality: Number(picks.quality.value) });
+        state.set(m.id, done.added ? "added" : "listed");
+      } catch (err) { state.set(m.id, "error: " + err.message); draw(); return; }
+      draw();
+    }
+  };
+  const draw = () => {
+    const busy = [...state.values()].includes("working");
+    for (const list of spots.values()) for (const { el, m } of list) {
+      const s = state.get(m.id) || "";
+      const said = { working: "Adding", added: "Added to Radarr", listed: "In Radarr", have: "Downloaded in Radarr" }[s];
+      el.replaceChildren(...(said ? [h("span", { class: "muted" }, said)] : [
+        h("button", { type: "button", class: "small", disabled: busy || !ready(), "aria-label": `Add ${m.title} to Radarr`, title: ready() ? null : "Choose a folder and quality first", onclick: () => add([m]) }, "Add"),
+        s ? h("span", { class: "none", role: "alert" }, s.slice(7)) : ""]));
+    }
+    for (const { el, r } of groups) {
+      const left = waiting(r.missing);
+      const all = h("button", { type: "button", class: "small", disabled: busy || !ready(), onclick: () => {
+        if (all.dataset.sure) return add(left);
+        all.dataset.sure = "1";
+        all.textContent = `Add ${left.length} films to Radarr?`;
+        setTimeout(() => { delete all.dataset.sure; all.textContent = `Add all ${left.length}`; }, 4000);
+      } }, `Add all ${left.length}`);
+      el.replaceChildren(...(left.length > 1 ? [all] : []));
+    }
+  };
+  (async () => {
+    try {
+      const [options, movies] = await Promise.all([api("radarr/options"), api("radarr/movies")]);
+      picks = addPickers(options, addTo || options);
+      for (const el of [picks.root, picks.quality]) el.addEventListener("change", () => { addTo = { root: picks.root.value, quality: picks.quality.value }; draw(); });
+      for (const r of rows) for (const m of r.missing) if (m.id in movies) state.set(m.id, movies[m.id] ? "have" : "listed");
+      bar.replaceChildren("Add to", picks.root, picks.quality);
+      draw();
+    } catch (err) { bar.replaceChildren(h("span", { class: "none" }, err.message)); }
+  })();
+  return { bar, film, series };
 }
 
 function scheduleForm(schedule) {

@@ -4,14 +4,14 @@ Shows what's tagged, and what isn't, across your Plex movie, TV and music librar
 
 > **Early version.** It works, but it's new and has had little testing outside one Plex server. Please report anything that looks wrong.
 
-Collatarr is **read-only**. It only sends GET requests to Plex and can't change your libraries.
+Collatarr is **read-only for Plex**. It only sends GET requests to it and can't change your libraries. If you connect Radarr, it can also add missing films there when you press a button.
 
 ## What it shows
 
 - **Overview:** counts per library of titles with no collection, no labels, no genres, no match, missing details, multiple files or locked fields
 - **Library:** every title with its path, collections, labels, genres and issues, with filters, search, a poster view, CSV export and a button to rescan just the library you're viewing
 - **Collections, Labels, Genres:** each one with its title count, including empty and single-title collections
-- **Incomplete:** film series where you own some of the released films but not all (needs a free TMDB key). Choose which movie libraries it uses in **Settings**
+- **Incomplete:** film series where you own some of the released films but not all (needs a free TMDB key). Choose which movie libraries it uses in **Settings**. Connect Radarr there to add missing films with one click
 
 ## Install
 
@@ -28,8 +28,8 @@ To build it yourself instead: `docker build -t collatarr .`
 
 ## Good to know
 
-- **Keep it on your LAN.** There's no login until you turn one on in **Settings**, and it's sent unencrypted unless you put HTTPS in front. Locked out? Run `docker exec collatarr python -m app.login off`.
-- **Your Plex token and TMDB key are stored unencrypted** in `/config/collatarr.db`, so protect that folder and its backups. The app never sends them to the browser, and asks for the token again if the server address changes. The login password is stored only as a hash.
+- **Keep it on your LAN.** There's no login until you turn one on in **Settings**, so anyone on your network could add films to a connected Radarr. The login is sent unencrypted unless you put HTTPS in front. Locked out? Run `docker exec collatarr python -m app.login off`.
+- **Your Plex token, TMDB key and Radarr API key are stored unencrypted** in `/config/collatarr.db`, so protect that folder and its backups. The app never sends them to the browser, and asks for the token again if the server address changes. The login password is stored only as a hash.
 - **TV is tracked per show and music per artist.** The path is the folder, not each episode or track.
 - **"No collection" counts smart collections as collections.** A title that's only in a smart collection isn't listed as missing one.
 - **Home-video libraries** that use Plex's personal media agent aren't reported as unmatched.

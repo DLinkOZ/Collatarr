@@ -67,6 +67,10 @@ a.tag:hover { border-color: var(--accent); text-decoration: none; }
 .note.bad { border-color: var(--bad); }
 .fields { display: grid; grid-template-columns: 120px minmax(0, 420px); gap: 10px 14px; margin-bottom: 20px; align-items: center; }
 .fields .wide { grid-column: 2; margin: 0; }
+.film { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; margin-bottom: 6px; }
+.spot { display: inline-flex; gap: 8px; align-items: center; font-size: 13px; }
+.small { min-height: 26px; padding: 2px 10px; font-size: 13px; }
+span.bar { margin: 0; }
 label.switch { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; }
 input[type=checkbox] { width: 18px; min-height: 18px; accent-color: var(--accent); }
 @media (max-width: 760px) {

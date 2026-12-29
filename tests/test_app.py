@@ -19,12 +19,16 @@ def make(tmp_path):
     fake_plex.app.state.methods.clear()
     fake_plex.app.state.fail_sections.clear()
     fake_plex.app.state.fail_batches = False
+    fake_plex.radarr.state.name = "Radarr"
+    fake_plex.radarr.state.movies.clear()
+    fake_plex.radarr.state.changes.clear()
     clients = []
 
     def build(**env):
         settings = {"CONFIG_DIR": str(tmp_path), "PLEX_URL": "http://plex", "PLEX_TOKEN": "test-token",
                     "TMDB_API_KEY": "abc", **env}
-        app = create_app(settings, httpx.ASGITransport(fake_plex.app), httpx.ASGITransport(fake_plex.tmdb))
+        app = create_app(settings, httpx.ASGITransport(fake_plex.app), httpx.ASGITransport(fake_plex.tmdb),
+                         httpx.ASGITransport(fake_plex.radarr))
         client = TestClient(app)
         client.__enter__()
         clients.append(client)
@@ -363,3 +367,42 @@ def test_upgrade_includes_every_library(make, tmp_path):
     db.commit()
     db.close()
     assert len(make().get("/api/incomplete").json()) == 1
+
+
+RADARR = {"url": "radarr:7878/", "key": "radarrkey", "root": "/content/movies", "quality": 4}
+
+
+def test_radarr_settings(make):
+    c = make()
+    save = lambda **changes: c.put("/api/settings/radarr", json={**RADARR, **changes})
+    assert c.get("/api/radarr/options").status_code == 502
+    assert save(key="wrong").status_code == 502 and save(key="").status_code == 422
+    fake_plex.radarr.state.name = "Whisparr"
+    assert "Whisparr" in save().json()["detail"]
+    fake_plex.radarr.state.name = "Radarr"
+    assert not c.get("/api/status").json()["radarr"]
+    assert save(root="/gone", quality=99).json() == {"ready": False}
+    assert save(key="").json() == {"ready": True}
+    assert save(key="", url="http://evil").status_code == 422  # a saved key never goes to a new address
+    got = c.get("/api/settings")
+    assert "radarrkey" not in got.text and got.json()["radarr"]["url"] == "http://radarr:7878"
+    assert fake_plex.radarr.state.changes == []
+    c.delete("/api/settings/radarr")
+    assert not c.get("/api/status").json()["radarr"]
+
+
+def test_add_missing_film_to_radarr(make):
+    c = make()
+    scan(c)
+    c.put("/api/settings/radarr", json={**RADARR, "search": False})
+    assert c.get("/api/radarr/movies").json() == {}
+    add = lambda film, **changes: c.put(f"/api/radarr/movies/{film}", json={"root": "/content/kids", "quality": 4, **changes})
+    assert add(1001).status_code == 422 and add(5).status_code == 422  # owned, or not listed
+    assert "Root folder does not exist" in add(1009, root="/nope").json()["detail"]
+    assert add(1009).json() == {"added": True}
+    [film] = fake_plex.radarr.state.movies
+    assert (film["rootFolderPath"], film["qualityProfileId"], film["monitored"]) == ("/content/kids", 4, True)
+    assert film["addOptions"] == {"searchForMovie": False} and "id" not in film
+    assert c.get("/api/radarr/movies").json() == {"1009": False}
+    assert add(1009).json() == {"added": False} and len(fake_plex.radarr.state.movies) == 1
+    assert {m for m, _ in fake_plex.radarr.state.changes} == {"POST"}

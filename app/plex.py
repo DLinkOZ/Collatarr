@@ -17,7 +17,7 @@ def truthy(value):
     return value in (True, 1, "1", "true")
 
 
-def clean_url(text):
+def clean_url(text, example="http://192.168.1.50:32400"):
     """Tidy a typed or pasted server address, such as one copied from Plex Web."""
     text = text.strip()
     try:
@@ -27,7 +27,7 @@ def clean_url(text):
     except ValueError:
         host = None
     if not host or parts.scheme not in ("http", "https") or "@" in parts.netloc or any(c.isspace() for c in text):
-        raise PlexError("That isn't a valid server address. Use something like http://192.168.1.50:32400.")
+        raise PlexError(f"That isn't a valid server address. Use something like {example}.")
     host = f"[{host}]" if ":" in host else host
     path = parts.path.rstrip("/")
     return f"{parts.scheme}://{host}{port}{'' if path.startswith('/web') else path}"
