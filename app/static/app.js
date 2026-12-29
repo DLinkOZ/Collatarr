@@ -155,7 +155,7 @@ const pages = {
     const [rows, every] = await Promise.all([api("incomplete" + (p.library ? "?library=" + encodeURIComponent(p.library) : "")), api("libraries")]);
     return [head, h("p", { class: "muted" }, "Series come from TMDB, so names can differ from your Plex collections. These are the ones where you own some of the released films but not all of them. Unreleased films aren't counted. Choosing a library shows series with a film in it, and films in your other scanned libraries still count as owned."),
       h("div", { class: "muted" }, `${rows.length.toLocaleString()} series`),
-      h("div", { class: "bar" }, libraryPicker("incomplete", p, every.filter((l) => l.type === "movie"))),
+      h("div", { class: "bar" }, libraryPicker("incomplete", p, every.filter((l) => l.type === "movie" && l.incomplete)), h("a", { class: "button", href: "#/settings" }, "Choose libraries")),
       rows.length ? table(["Series", num("Owned"), "You have", "Missing"], rows.map((r) => h("tr", {},
         h("td", {}, h("a", { href: "https://www.themoviedb.org/collection/" + r.id, target: "_blank", rel: "noreferrer" }, r.name)),
         h("td", { class: "num" }, `${r.owned} of ${r.total}`),
@@ -182,8 +182,11 @@ const pages = {
       saved.leftover.length > 0 && note(`Your settings are stored in Collatarr now. You can remove these from your compose file: ${saved.leftover.join(", ")}.`),
       ...plexForm(saved.plex),
       h("h2", {}, "Libraries"), h("p", { class: "muted" }, "Only libraries that are switched on are scanned and reported. Photo libraries aren't supported."),
-      libs.length ? table(["Include", "Library", "Type", "Plex ID", num("Titles"), "Last scan"], libs.map((l) => h("tr", {},
+      h("p", { class: "muted" }, "Incomplete page: clear this for movie libraries whose series you don't want listed there. Their films still count as owned."),
+      libs.length ? table(["Include", "Incomplete page", "Library", "Type", "Plex ID", num("Titles"), "Last scan"], libs.map((l) => h("tr", {},
         h("td", {}, h("input", { type: "checkbox", "aria-label": "Include " + l.title, checked: !!l.enabled, disabled: !l.available, onchange: act(() => api("libraries/" + l.key, "PUT", { enabled: !l.enabled })) })),
+        h("td", {}, l.type === "movie" && h("input", { type: "checkbox", "aria-label": `Use ${l.title} on the Incomplete page`, checked: !!l.incomplete, disabled: !l.available || !l.enabled,
+          onchange: act(async () => { await api("libraries/" + l.key, "PUT", { incomplete: !l.incomplete }); return l.incomplete ? `${l.title} no longer adds series to the Incomplete page.` : `${l.title} is back on the Incomplete page. Scan it to look up any new films.`; }) })),
         h("td", {}, l.title, !l.available && h("div", { class: "none" }, "No longer in Plex")),
         h("td", {}, { movie: "Movies", show: "TV", artist: "Music" }[l.type] + (l.manual ? ", added by ID" : "")),
         h("td", {}, l.key), h("td", { class: "num" }, l.items.toLocaleString()), h("td", { class: "muted" }, when(l.scanned_at)))))

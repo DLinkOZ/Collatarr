@@ -9,7 +9,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS libraries(
   key INTEGER PRIMARY KEY, title TEXT, type TEXT, agent TEXT,
   enabled INTEGER DEFAULT 1, manual INTEGER DEFAULT 0, available INTEGER DEFAULT 1,
-  scanned_at TEXT, error TEXT);
+  scanned_at TEXT, error TEXT, incomplete INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS items(
   key INTEGER PRIMARY KEY, library_key INTEGER, title TEXT, sort_title TEXT, year INTEGER,
   path TEXT, thumb TEXT, tmdb_id INTEGER, unmatched INTEGER, no_poster INTEGER,
@@ -70,6 +70,8 @@ class Database:
             for column in ("versions", "parts"):
                 if column not in have:
                     db.execute(f"ALTER TABLE items ADD COLUMN {column} INTEGER DEFAULT 0")
+            if "incomplete" not in {r["name"] for r in db.execute("PRAGMA table_info(libraries)")}:
+                db.execute("ALTER TABLE libraries ADD COLUMN incomplete INTEGER DEFAULT 1")
 
     @contextmanager
     def open(self):
@@ -111,6 +113,12 @@ class Database:
     def set_enabled(self, key, enabled):
         with self.open() as db:
             return db.execute("UPDATE libraries SET enabled=? WHERE key=?", (int(enabled), key)).rowcount
+
+    def set_incomplete(self, key, included):
+        """Whether a movie library's films can put a series on the Incomplete page."""
+        with self.open() as db:
+            return db.execute("UPDATE libraries SET incomplete=? WHERE key=? AND type='movie'",
+                              (int(included), key)).rowcount
 
     def set_error(self, key, message):
         with self.open() as db:
@@ -215,12 +223,13 @@ class Database:
             return row["thumb"] if row else None
 
     # --- TMDB ------------------------------------------------------------
-    def owned_movies(self, library=None):
+    def owned_movies(self, library=None, included=False):
+        """TMDB IDs of owned films, optionally from one library or only those included in Incomplete."""
         with self.open() as db:
             return {r[0] for r in db.execute(
                 "SELECT DISTINCT i.tmdb_id FROM items i JOIN libraries l ON l.key=i.library_key "
-                f"WHERE i.tmdb_id IS NOT NULL AND l.type='movie' AND {ACTIVE} AND (? IS NULL OR l.key=?)",
-                (library, library))}
+                f"WHERE i.tmdb_id IS NOT NULL AND l.type='movie' AND {ACTIVE} AND (? IS NULL OR l.key=?) "
+                "AND l.incomplete>=?", (library, library, int(included)))}
 
     def fresh(self, table, since):
         assert table in ("tmdb_movies", "tmdb_collections")
@@ -244,10 +253,11 @@ class Database:
     def incomplete(self, library=None):
         """Franchises where you own some, but not all, of the released films.
 
-        With a library, only franchises with a film in it. A film in any library still counts as owned.
+        A franchise is listed if an included library (or the one given) has a film in it. A film in any
+        library, included or not, still counts as owned.
         """
         owned, today, out = self.owned_movies(), date.today().isoformat(), []
-        wanted = self.franchise_ids(self.owned_movies(library) if library else owned)
+        wanted = self.franchise_ids(self.owned_movies(library, included=True))
         with self.open() as db:
             rows = db.execute("SELECT * FROM tmdb_collections ORDER BY name COLLATE NOCASE").fetchall()
             have = {}

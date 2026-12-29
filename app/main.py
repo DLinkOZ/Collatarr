@@ -20,7 +20,7 @@ from .login import Gate, make_record
 from .plex import PlexClient, PlexError, clean_url
 from .scan import Scanner
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 STATIC = Path(__file__).parent / "static"
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include URLs
@@ -51,7 +51,8 @@ class Login(BaseModel):
 
 
 class Toggle(BaseModel):
-    enabled: bool
+    enabled: Optional[bool] = None
+    incomplete: Optional[bool] = None
 
 
 def cell(value):
@@ -240,8 +241,10 @@ def create_app(env=os.environ, plex_transport=None, tmdb_transport=None):
 
     @app.put("/api/libraries/{key}")
     def toggle(key: int, body: Toggle):
-        if not db.set_enabled(key, body.enabled):
+        if body.enabled is not None and not db.set_enabled(key, body.enabled):
             raise HTTPException(404, "No such library")
+        if body.incomplete is not None and not db.set_incomplete(key, body.incomplete):
+            raise HTTPException(404, "No such movie library")
         return db.libraries()
 
     @app.post("/api/scan", status_code=202)

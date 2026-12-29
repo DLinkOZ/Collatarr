@@ -136,7 +136,7 @@ class Scanner:
     async def franchises(self, key):
         """TMDB answers are cached: 90 days per film, 14 days per franchise."""
         now = time.time()
-        owned = await asyncio.to_thread(self.db.owned_movies)
+        owned = await asyncio.to_thread(self.db.owned_movies, None, True)
         todo = owned - await asyncio.to_thread(self.db.fresh, "tmdb_movies", now - 90 * DAY)
         async with self.tmdb_client(key) as http:
             async def movie(i):

@@ -11,7 +11,7 @@ Collatarr is **read-only**. It only sends GET requests to Plex and can't change 
 - **Overview:** counts per library of titles with no collection, no labels, no genres, no match, missing details, multiple files or locked fields
 - **Library:** every title with its path, collections, labels, genres and issues, with filters, search, a poster view, CSV export and a button to rescan just the library you're viewing
 - **Collections, Labels, Genres:** each one with its title count, including empty and single-title collections
-- **Incomplete:** film series where you own some of the released films but not all (needs a free TMDB key)
+- **Incomplete:** film series where you own some of the released films but not all (needs a free TMDB key). Choose which movie libraries it uses in **Settings**
 
 ## Install
 

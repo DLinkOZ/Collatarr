@@ -325,3 +325,41 @@ def test_scan_one_library(make):
     assert c.app.state.scanner.db.get_meta("last_scan") == last
     c.put("/api/libraries/2", json={"enabled": False})
     assert c.post("/api/scan", params={"library": 2}).status_code == 404
+
+
+def test_choose_libraries_for_incomplete(make, tmp_path):
+    c = make()
+    c.post("/api/libraries/discover")
+    c.put("/api/libraries/1", json={"incomplete": False})
+    scan(c)
+    assert c.get("/api/incomplete").json() == []
+    assert c.get("/api/incomplete", params={"library": 1}).json() == []
+    db = sqlite3.connect(tmp_path / "collatarr.db")
+    assert db.execute("SELECT COUNT(*) FROM tmdb_movies").fetchone()[0] == 0  # nothing sent to TMDB
+    db.close()
+    assert c.get("/api/items", params={"library": 1}).json()["total"] == 458  # still scanned
+    c.post("/api/libraries/discover")
+    c.put("/api/libraries/1", json={"enabled": True})
+    assert next(l for l in c.get("/api/libraries").json() if l["key"] == 1)["incomplete"] == 0  # choice kept
+    c.put("/api/libraries/1", json={"incomplete": True})
+    scan(c)
+    assert len(c.get("/api/incomplete").json()) == 1
+    # An excluded library lists no series of its own, but its films still count as owned.
+    db = sqlite3.connect(tmp_path / "collatarr.db")
+    db.execute("UPDATE items SET library_key=3 WHERE key=102")
+    db.commit()
+    db.close()
+    c.put("/api/libraries/3", json={"incomplete": False})
+    [row] = c.get("/api/incomplete").json()
+    assert (row["owned"], row["total"]) == (2, 3)
+    assert c.put("/api/libraries/2", json={"incomplete": False}).status_code == 404  # TV
+
+
+def test_upgrade_includes_every_library(make, tmp_path):
+    c = make()
+    scan(c)
+    db = sqlite3.connect(tmp_path / "collatarr.db")
+    db.execute("ALTER TABLE libraries DROP COLUMN incomplete")
+    db.commit()
+    db.close()
+    assert len(make().get("/api/incomplete").json()) == 1
